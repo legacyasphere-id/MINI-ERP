@@ -35,6 +35,7 @@ export const authApi = {
     try {
       const res = await apiClient.post<AuthResponse>('/auth/login', data, {
         adapter: axios.defaults.adapter,
+        headers: { 'X-Bypass-Demo': '1' },
       });
       disableDemoMode();
       return res.data;

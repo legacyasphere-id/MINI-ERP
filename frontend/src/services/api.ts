@@ -18,7 +18,10 @@ apiClient.interceptors.request.use((config) => {
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
-  if (!config.adapter && isDemoModeActive()) {
+  const bypassDemo = config.headers?.['X-Bypass-Demo'] === '1';
+  if (bypassDemo) {
+    delete config.headers['X-Bypass-Demo'];
+  } else if (isDemoModeActive() && config.adapter !== demoAdapter) {
     config.adapter = demoAdapter;
   }
   return config;
@@ -27,7 +30,7 @@ apiClient.interceptors.request.use((config) => {
 apiClient.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
+    if (error.response?.status === 401 && !isDemoModeActive()) {
       const pathname = typeof window !== 'undefined' ? window.location.pathname : '';
       if (shouldRedirectOn401(error.config?.url, pathname)) {
         localStorage.removeItem('token');

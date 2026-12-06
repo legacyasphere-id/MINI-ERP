@@ -334,6 +334,16 @@ test('authApi.login activates Demo Mode on 503 DB_UNAVAILABLE for demo credentia
     });
     assert.equal(demoAuth.user.email, 'admin@inventoryos.com');
     assert.equal(isDemoModeActive(), true);
+
+    // Subsequent standard apiClient calls (which carry Axios v1 default adapter array)
+    // must route through demoAdapter instead of hitting the live backend and getting 401
+    const { apiClient } = await import('../src/services/api');
+    const alertsRes = await apiClient.get('/dashboard/alerts');
+    assert.equal(alertsRes.status, 200);
+    assert.equal(Array.isArray(alertsRes.data), true);
+    const meRes = await apiClient.get('/auth/me');
+    assert.equal(meRes.status, 200);
+    assert.equal(meRes.data.email, 'admin@inventoryos.com');
   } finally {
     axios.defaults.adapter = originalDefaultAdapter;
   }
