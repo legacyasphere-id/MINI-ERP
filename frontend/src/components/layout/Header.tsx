@@ -2,7 +2,7 @@ import { Search, RefreshCw, LogOut } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { cn } from '@/lib/cn';
-import { useMe, useLogout } from '@/hooks/useAuth';
+import { useMe, useLogout, useDemoMode } from '@/hooks/useAuth';
 
 const PAGE_TITLES: Record<string, string> = {
   '/dashboard':  'Dashboard',
@@ -22,6 +22,7 @@ export function Header() {
   const searchRef = useRef<HTMLInputElement>(null);
   const { data: user } = useMe();
   const logout = useLogout();
+  const isDemo = useDemoMode();
 
   // [/] to focus search
   useEffect(() => {
@@ -61,7 +62,7 @@ export function Header() {
           type="search"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search SKU, name… [/]"
+          placeholder="Search SKU, name... [/]"
           aria-label="Search"
           className={cn(
             'h-input w-full rounded bg-surface-base pl-8 pr-3 text-sm text-ink',
@@ -75,13 +76,25 @@ export function Header() {
       {/* Spacer */}
       <div className="flex-1" />
 
+      {/* Transparent Demo Mode badge */}
+      {isDemo && (
+        <span
+          data-testid="demo-mode-badge"
+          title="Interactive offline seed session stored in browser sessionStorage"
+          className="inline-flex items-center gap-1.5 rounded border border-accent-gold/40 bg-accent-gold/10 px-2.5 py-1 text-xs font-medium text-accent-gold shrink-0"
+        >
+          <span className="h-1.5 w-1.5 rounded-full bg-accent-gold" aria-hidden />
+          Demo Mode (Offline Seed)
+        </span>
+      )}
+
       {/* Sync indicator */}
       <button
         className="flex items-center gap-1.5 text-ink-muted hover:text-ink-dim transition-colors duration-fast"
-        title="Last synced"
+        title={isDemo ? 'Session seed active' : 'Last synced'}
       >
         <RefreshCw className="h-3.5 w-3.5" aria-hidden />
-        <span className="text-xs tabular-nums">{lastSync}</span>
+        <span className="text-xs tabular-nums">{isDemo ? 'Session seed' : lastSync}</span>
       </button>
 
       {/* User + logout */}
