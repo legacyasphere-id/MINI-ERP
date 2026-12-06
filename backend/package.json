@@ -11,7 +11,8 @@
     "build": "tsc --project tsconfig.json",
     "start": "node dist/server.js",
     "postinstall": "prisma generate",
-    "lint": "eslint \"src/**/*.ts\"",
+    "lint": "tsc --noEmit",
+    "test": "tsx --test tests/error-health.test.ts",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
     "db:studio": "prisma studio"

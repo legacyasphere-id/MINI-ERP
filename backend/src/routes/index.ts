@@ -8,14 +8,16 @@ import { ordersRouter }     from './orders.routes';
 import { suppliersRouter }  from './suppliers.routes';
 import { analyticsRouter }  from './analytics.routes';
 import { settingsRouter }   from './settings.routes';
+import { getApiHealth }     from '../controllers/health.controller';
 import { authenticate }     from '../middleware/auth.middleware';
 
 export const router = Router();
 
-// Public — no token required
+// Public - no token required
+router.get('/health', getApiHealth);
 router.use('/auth', authRouter);
 
-// Protected — valid JWT required for everything below
+// Protected - valid JWT required for everything below
 router.use(authenticate as RequestHandler);
 router.use('/products',  productsRouter);
 router.use('/users',     usersRouter);
