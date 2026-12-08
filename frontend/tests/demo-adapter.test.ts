@@ -349,3 +349,75 @@ test('authApi.login activates Demo Mode on 503 DB_UNAVAILABLE for demo credentia
   }
 });
 
+test('integrations: Demo Mode streams HMAC-signed po.received and inventory.cogs_posted events and isolates secret to sessionStorage', async () => {
+  const client = createTestClient();
+  const captured: Array<{ url: string; headers: Record<string, string>; body: string }> = [];
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const body = String(init?.body ?? '');
+    captured.push({ url, headers, body });
+
+    if (url.endsWith('/api/v1/health')) {
+      return new Response(JSON.stringify({ status: 'ok', service: 'legacya-ledger' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        status: 'processed',
+        inbox_id: '01JDEMOERP1',
+        journal_entry_id: '01JDEMOJOURNAL1',
+      }),
+      { status: 201, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const cfgRes = await client.put('/integrations/ledger-stream/config', {
+      enabled: true,
+      ledgerUrl: 'http://127.0.0.1:8000/',
+      tenantId: '01JEXTENANT000000000000001',
+      signingSecret: 'lgs_demo_session_secret_9876',
+      idrMultiplier: 16000,
+      ppnRate: 0.11,
+    });
+    assert.equal(cfgRes.status, 200);
+    assert.equal(cfgRes.data.config.hasSecret, true);
+    assert.equal(cfgRes.data.config.secretHint, 'lgs_dem...9876');
+    assert.equal(memLocal.getItem('inventoryos_demo_ledger_secret_v1'), null);
+    assert.equal(memSession.getItem('inventoryos_demo_ledger_secret_v1'), 'lgs_demo_session_secret_9876');
+
+    const pingRes = await client.post('/integrations/ledger-stream/ping');
+    assert.equal(pingRes.data.ok, true);
+
+    await client.patch('/orders/po-seed-001/receive', {
+      lines: [{ lineId: 'pol-001-1', actualQty: 2 }],
+    });
+
+    await client.post('/movements', {
+      type: 'issue',
+      productId: 'itm-003',
+      qty: 3,
+      fromLocation: 'B-01-C2',
+    });
+
+    const stateRes = await client.get('/integrations/ledger-stream');
+    assert.equal(stateRes.data.outbox.length, 2);
+    assert.equal(stateRes.data.outbox[0].envelope.event_type, 'inventory.cogs_posted');
+    assert.equal(stateRes.data.outbox[0].status, 'processed');
+    assert.equal(stateRes.data.outbox[1].envelope.event_type, 'po.received');
+    assert.equal(stateRes.data.outbox[1].status, 'processed');
+
+    const streamCalls = captured.filter((c) => c.url.endsWith('/api/v1/streams/events'));
+    assert.equal(streamCalls.length, 2);
+    assert.equal(streamCalls[0].headers['X-Legacya-Source'], 'mini-erp');
+    assert.ok((streamCalls[0].headers['X-Legacya-Signature'] ?? '').length === 64);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

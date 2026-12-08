@@ -3,17 +3,19 @@ import { Check } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { settingsApi, type AppSettings } from '@/services/settings.service';
+import { LedgerStreamCard } from '@/components/features/integrations/LedgerStreamCard';
 import { useToast } from '@/lib/toast';
 
 
-const TIMEZONES = ['UTC', 'America/New_York', 'America/Los_Angeles', 'Europe/London', 'Europe/Berlin', 'Asia/Singapore', 'Asia/Tokyo', 'Australia/Sydney'];
+const TIMEZONES = ['UTC', 'Asia/Jakarta', 'America/New_York', 'America/Los_Angeles', 'Europe/London', 'Europe/Berlin', 'Asia/Singapore', 'Asia/Tokyo', 'Australia/Sydney'];
 const CURRENCIES = [
-  { value: 'USD', label: 'USD — US Dollar' },
-  { value: 'EUR', label: 'EUR — Euro' },
-  { value: 'GBP', label: 'GBP — British Pound' },
-  { value: 'SGD', label: 'SGD — Singapore Dollar' },
-  { value: 'AUD', label: 'AUD — Australian Dollar' },
-  { value: 'JPY', label: 'JPY — Japanese Yen' },
+  { value: 'IDR', label: 'IDR - Indonesian Rupiah' },
+  { value: 'USD', label: 'USD - US Dollar' },
+  { value: 'EUR', label: 'EUR - Euro' },
+  { value: 'GBP', label: 'GBP - British Pound' },
+  { value: 'SGD', label: 'SGD - Singapore Dollar' },
+  { value: 'AUD', label: 'AUD - Australian Dollar' },
+  { value: 'JPY', label: 'JPY - Japanese Yen' },
 ];
 
 const SELECT_CLS = 'h-input rounded border border-stroke bg-surface-base px-2.5 text-sm text-ink focus:border-stroke-focus focus:outline-none transition-colors duration-fast disabled:opacity-40';
@@ -204,6 +206,8 @@ export function SettingsPage() {
           {error && <span className="text-sm text-status-error">{error}</span>}
         </div>
       </form>
+
+      <LedgerStreamCard />
     </div>
   );
 }

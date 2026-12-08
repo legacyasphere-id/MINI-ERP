@@ -8,6 +8,7 @@ import { ordersRouter }     from './orders.routes';
 import { suppliersRouter }  from './suppliers.routes';
 import { analyticsRouter }  from './analytics.routes';
 import { settingsRouter }   from './settings.routes';
+import { integrationsRouter } from './integrations.routes';
 import { getApiHealth }     from '../controllers/health.controller';
 import { authenticate }     from '../middleware/auth.middleware';
 
@@ -27,3 +28,4 @@ router.use('/orders',    ordersRouter);
 router.use('/suppliers', suppliersRouter);
 router.use('/analytics', analyticsRouter);
 router.use('/settings',  settingsRouter);
+router.use('/integrations', integrationsRouter);
