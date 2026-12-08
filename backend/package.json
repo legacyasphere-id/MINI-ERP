@@ -12,7 +12,7 @@
     "start": "node dist/server.js",
     "postinstall": "prisma generate",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/error-health.test.ts",
+    "test": "tsx --test tests/error-health.test.ts tests/ledger-stream.test.ts",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
     "db:studio": "prisma studio"

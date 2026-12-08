@@ -1,5 +1,6 @@
 import { Prisma, MovementType } from '@prisma/client';
 import { prisma } from './prisma.service';
+import { ledgerStreamService } from './ledger-stream.service';
 import { z } from 'zod';
 
 export const CreateMovementSchema = z.object({
@@ -44,11 +45,12 @@ export const movementsService = {
 
   async create(data: CreateMovementInput, operatorId?: string) {
     const type = data.type as MovementType;
+    let cogsMeta: { sku: string; name: string; unitCost: number } | null = null;
 
-    return prisma.$transaction(async (tx) => {
+    const movement = await prisma.$transaction(async (tx) => {
       const product = await tx.product.findUniqueOrThrow({
         where: { id: data.productId },
-        select: { currentQty: true },
+        select: { currentQty: true, sku: true, name: true, costPrice: true },
       });
 
       const delta =
@@ -57,7 +59,14 @@ export const movementsService = {
         type === 'adjust'   ?  data.qty :
         0; // transfer: no net change
 
-      const movement = await tx.stockMovement.create({
+      if (product.currentQty + delta < 0) {
+        throw Object.assign(
+          new Error(`Insufficient stock for movement (available: ${product.currentQty})`),
+          { statusCode: 422 }
+        );
+      }
+
+      const created = await tx.stockMovement.create({
         data: {
           type,
           productId:    data.productId,
@@ -78,7 +87,33 @@ export const movementsService = {
         });
       }
 
-      return movement;
+      if (type === 'issue' || (type === 'adjust' && data.qty < 0)) {
+        cogsMeta = {
+          sku: product.sku,
+          name: product.name,
+          unitCost: Number(product.costPrice),
+        };
+      }
+
+      return created;
     });
+
+    if (cogsMeta && (type === 'issue' || (type === 'adjust' && data.qty < 0))) {
+      const meta: { sku: string; name: string; unitCost: number } = cogsMeta;
+      void ledgerStreamService
+        .emitInventoryCogsPosted({
+          movementId: movement.id,
+          movementType: type === 'issue' ? 'issue' : 'adjust',
+          sku: meta.sku,
+          productName: meta.name,
+          qty: Math.abs(data.qty),
+          unitCost: meta.unitCost,
+        })
+        .catch(() => {
+          // Outbox retains failures without breaking warehouse movement
+        });
+    }
+
+    return movement;
   },
 };

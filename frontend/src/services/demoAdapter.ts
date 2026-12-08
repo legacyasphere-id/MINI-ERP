@@ -8,6 +8,18 @@ import type { ApiSupplier } from './suppliers.service';
 import type { DashboardStats } from './dashboard.service';
 import type { AnalyticsStats } from './analytics.service';
 import type { AppSettings } from './settings.service';
+import {
+  buildBrowserCogsEnvelope,
+  buildBrowserPoReceivedEnvelope,
+  maskSecretValue,
+  normalizeLedgerBaseUrl,
+  signBrowserStreamPayload,
+  type ErpLedgerEventType,
+  type ErpLedgerStreamEnvelope,
+  type ErpLedgerStreamPublicConfig,
+  type ErpStreamOutboxRecord,
+  type StreamDeliveryStatus,
+} from './ledgerStream.service';
 
 export const DEMO_TOKEN = 'demo-offline-seed-token';
 export const DEMO_ADMIN_EMAIL = 'admin@inventoryos.com';
@@ -15,6 +27,7 @@ export const DEMO_ADMIN_PASSWORD = 'password123';
 
 const DEMO_MODE_KEY = 'inventoryos_demo_mode';
 const DEMO_STATE_KEY = 'inventoryos_demo_state_v1';
+const DEMO_LEDGER_SECRET_KEY = 'inventoryos_demo_ledger_secret_v1';
 
 type DemoListener = () => void;
 const listeners = new Set<DemoListener>();
@@ -182,6 +195,14 @@ interface DemoMovementRecord {
   timestamp: string;
 }
 
+interface DemoLedgerConfig {
+  enabled: boolean;
+  ledgerUrl: string;
+  tenantId: string;
+  idrMultiplier: number;
+  ppnRate: number;
+}
+
 interface DemoState {
   products: DemoProductRecord[];
   orders: DemoPORecord[];
@@ -189,6 +210,8 @@ interface DemoState {
   movements: DemoMovementRecord[];
   users: DemoUserRecord[];
   settings: AppSettings;
+  ledgerConfig: DemoLedgerConfig;
+  ledgerOutbox: ErpStreamOutboxRecord[];
   currentUserId: string;
   seq: number;
 }
@@ -413,6 +436,16 @@ function buildInitialState(): DemoState {
     movementLogLimit: 20,
   };
 
+  const meta = import.meta as unknown as { env?: Record<string, unknown> };
+  const defaultLedgerUrl =
+    typeof meta.env?.VITE_LEDGER_API_URL === 'string' && meta.env.VITE_LEDGER_API_URL.trim()
+      ? meta.env.VITE_LEDGER_API_URL.trim()
+      : 'http://127.0.0.1:8000';
+  const defaultTenantId =
+    typeof meta.env?.VITE_LEDGER_TENANT_ID === 'string'
+      ? meta.env.VITE_LEDGER_TENANT_ID.trim()
+      : '';
+
   return {
     products,
     orders,
@@ -420,6 +453,14 @@ function buildInitialState(): DemoState {
     movements,
     users,
     settings,
+    ledgerConfig: {
+      enabled: false,
+      ledgerUrl: defaultLedgerUrl,
+      tenantId: defaultTenantId,
+      idrMultiplier: 16000,
+      ppnRate: 0.11,
+    },
+    ledgerOutbox: [],
     currentUserId: adminId,
     seq: 100,
   };
@@ -462,6 +503,174 @@ export function resetDemoState(): void {
   memoryFallbackState = null;
   const session = getStorage('sessionStorage');
   session?.removeItem(DEMO_STATE_KEY);
+  session?.removeItem(DEMO_LEDGER_SECRET_KEY);
+}
+
+function ensureLedgerDefaults(state: DemoState): void {
+  if (!state.ledgerConfig) {
+    state.ledgerConfig = {
+      enabled: false,
+      ledgerUrl: 'http://127.0.0.1:8000',
+      tenantId: '',
+      idrMultiplier: 16000,
+      ppnRate: 0.11,
+    };
+  }
+  if (!Array.isArray(state.ledgerOutbox)) {
+    state.ledgerOutbox = [];
+  }
+}
+
+function getDemoSigningSecret(): string {
+  return getStorage('sessionStorage')?.getItem(DEMO_LEDGER_SECRET_KEY) ?? '';
+}
+
+function setDemoSigningSecret(secret: string): void {
+  const session = getStorage('sessionStorage');
+  if (!session) return;
+  if (secret.trim()) {
+    session.setItem(DEMO_LEDGER_SECRET_KEY, secret.trim());
+  } else {
+    session.removeItem(DEMO_LEDGER_SECRET_KEY);
+  }
+}
+
+function toPublicDemoLedgerConfig(state: DemoState): ErpLedgerStreamPublicConfig {
+  ensureLedgerDefaults(state);
+  const secret = getDemoSigningSecret();
+  return {
+    ...state.ledgerConfig,
+    hasSecret: secret.length > 0,
+    secretHint: maskSecretValue(secret),
+  };
+}
+
+async function transmitDemoEnvelope(
+  state: DemoState,
+  envelope: ErpLedgerStreamEnvelope
+): Promise<{
+  status: StreamDeliveryStatus;
+  httpStatus: number | null;
+  inboxId: string | null;
+  journalEntryId: string | null;
+  errorMessage: string | null;
+}> {
+  const baseUrl = normalizeLedgerBaseUrl(state.ledgerConfig.ledgerUrl);
+  const secret = getDemoSigningSecret();
+  if (!baseUrl) {
+    return {
+      status: 'failed',
+      httpStatus: null,
+      inboxId: null,
+      journalEntryId: null,
+      errorMessage: 'Ledger Base URL is empty',
+    };
+  }
+  if (!secret) {
+    return {
+      status: 'queued',
+      httpStatus: null,
+      inboxId: null,
+      journalEntryId: null,
+      errorMessage: 'HMAC signing secret missing; event queued in session outbox',
+    };
+  }
+  if (!envelope.tenant_id || envelope.tenant_id === 'unconfigured-tenant') {
+    return {
+      status: 'queued',
+      httpStatus: null,
+      inboxId: null,
+      journalEntryId: null,
+      errorMessage: 'Workspace Tenant ID missing; event queued in session outbox',
+    };
+  }
+
+  try {
+    const rawBody = JSON.stringify(envelope);
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = await signBrowserStreamPayload(timestamp, rawBody, secret);
+
+    const response = await globalThis.fetch(`${baseUrl}/api/v1/streams/events`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'X-Legacya-Source': 'mini-erp',
+        'X-Legacya-Timestamp': timestamp,
+        'X-Legacya-Signature': signature,
+      },
+      body: rawBody,
+    });
+
+    const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    const rawStatus = typeof body.status === 'string' ? body.status : '';
+    const inboxId = typeof body.inbox_id === 'string' ? body.inbox_id : null;
+    const journalEntryId = typeof body.journal_entry_id === 'string' ? body.journal_entry_id : null;
+
+    if (response.ok) {
+      const status: StreamDeliveryStatus =
+        rawStatus === 'duplicate_ignored'
+          ? 'duplicate_ignored'
+          : rawStatus === 'needs_review'
+            ? 'needs_review'
+            : 'processed';
+      return { status, httpStatus: response.status, inboxId, journalEntryId, errorMessage: null };
+    }
+
+    const errorMessage =
+      typeof body.message === 'string' && body.message.trim()
+        ? body.message
+        : `Ledger rejected event (HTTP ${response.status})`;
+    return { status: 'failed', httpStatus: response.status, inboxId, journalEntryId, errorMessage };
+  } catch (err: unknown) {
+    return {
+      status: 'failed',
+      httpStatus: null,
+      inboxId: null,
+      journalEntryId: null,
+      errorMessage: err instanceof Error ? err.message : 'Unable to reach Legacya Ledger',
+    };
+  }
+}
+
+async function enqueueDemoLedgerEnvelope(
+  state: DemoState,
+  envelope: ErpLedgerStreamEnvelope
+): Promise<ErpStreamOutboxRecord> {
+  ensureLedgerDefaults(state);
+  const nowIso = new Date().toISOString();
+  const record: ErpStreamOutboxRecord = {
+    id: envelope.event_id,
+    envelope,
+    status: 'queued',
+    attempts: 0,
+    httpStatus: null,
+    inboxId: null,
+    journalEntryId: null,
+    errorMessage: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  state.ledgerOutbox = [record, ...state.ledgerOutbox].slice(0, 50);
+
+  if (!state.ledgerConfig.enabled) {
+    record.errorMessage = 'Stream producer disabled; event held in session outbox';
+    saveState(state);
+    return { ...record };
+  }
+
+  record.status = 'sending';
+  record.attempts = 1;
+  const result = await transmitDemoEnvelope(state, envelope);
+  record.status = result.status;
+  record.httpStatus = result.httpStatus;
+  record.inboxId = result.inboxId;
+  record.journalEntryId = result.journalEntryId;
+  record.errorMessage = result.errorMessage;
+  record.updatedAt = new Date().toISOString();
+  saveState(state);
+  return { ...record };
 }
 
 // ---------------------------------------------------------------------------
@@ -868,6 +1077,23 @@ export const demoAdapter: AxiosAdapter = async (config) => {
     }
 
     state.movements.unshift(newMov);
+    ensureLedgerDefaults(state);
+    if (
+      (type === 'issue' || (type === 'adjust' && qty < 0)) &&
+      (state.ledgerConfig.enabled || state.ledgerConfig.tenantId)
+    ) {
+      const cogsEnv = buildBrowserCogsEnvelope({
+        tenantId: state.ledgerConfig.tenantId || 'unconfigured-tenant',
+        movementId: newMov.id,
+        movementType: type === 'issue' ? 'issue' : 'adjust',
+        sku: product.sku,
+        productName: product.name,
+        qty: Math.abs(qty),
+        unitCost: product.costPrice,
+        idrMultiplier: state.ledgerConfig.idrMultiplier,
+      });
+      await enqueueDemoLedgerEnvelope(state, cogsEnv);
+    }
     saveState(state);
 
     return respond(config, 201, toApiMovement(newMov, state));
@@ -973,6 +1199,8 @@ export const demoAdapter: AxiosAdapter = async (config) => {
     }
 
     const nowIso = new Date().toISOString();
+    const receivedBatch: Array<{ sku: string; name: string; qty: number; unitCost: number }> = [];
+    let firstMovId = '';
     for (const rawLine of inputLines) {
       const entry = rawLine as Record<string, unknown>;
       const lineId = String(entry.lineId ?? '');
@@ -995,8 +1223,10 @@ export const demoAdapter: AxiosAdapter = async (config) => {
       prod.updatedAt = nowIso;
 
       state.seq += 1;
+      const movId = `mov-demo-${state.seq}`;
+      if (!firstMovId) firstMovId = movId;
       state.movements.unshift({
-        id: `mov-demo-${state.seq}`,
+        id: movId,
         type: 'receive',
         productId: prod.id,
         qty,
@@ -1007,12 +1237,35 @@ export const demoAdapter: AxiosAdapter = async (config) => {
         note,
         timestamp: nowIso,
       });
+      receivedBatch.push({
+        sku: prod.sku,
+        name: prod.name,
+        qty,
+        unitCost: targetLine.unitCost,
+      });
     }
 
     const allReceived = po.lines.every((l) => l.receivedQty >= l.orderedQty);
     const anyReceived = po.lines.some((l) => l.receivedQty > 0);
     po.status = allReceived ? 'received' : anyReceived ? 'partial' : 'confirmed';
     po.updatedAt = nowIso;
+
+    ensureLedgerDefaults(state);
+    if (
+      receivedBatch.length > 0 &&
+      (state.ledgerConfig.enabled || state.ledgerConfig.tenantId)
+    ) {
+      const poEnv = buildBrowserPoReceivedEnvelope({
+        tenantId: state.ledgerConfig.tenantId || 'unconfigured-tenant',
+        poId: po.id,
+        receiptBatchRef: firstMovId || String(state.seq),
+        supplierName: po.supplierName,
+        lines: receivedBatch,
+        idrMultiplier: state.ledgerConfig.idrMultiplier,
+        ppnRate: state.ledgerConfig.ppnRate,
+      });
+      await enqueueDemoLedgerEnvelope(state, poEnv);
+    }
 
     saveState(state);
     return respond(config, 200, toApiOrder(po, state));
@@ -1317,6 +1570,145 @@ export const demoAdapter: AxiosAdapter = async (config) => {
     target.updatedAt = new Date().toISOString();
     saveState(state);
     return respond(config, 200, toPublicUser(target));
+  }
+
+  // Integrations: /integrations/ledger-stream*
+  if (path === '/integrations/ledger-stream' && method === 'get') {
+    ensureLedgerDefaults(state);
+    return respond(config, 200, {
+      config: toPublicDemoLedgerConfig(state),
+      outbox: [...state.ledgerOutbox],
+    });
+  }
+
+  if (path === '/integrations/ledger-stream/config' && method === 'put') {
+    ensureLedgerDefaults(state);
+    const currentUser =
+      state.users.find((u) => u.id === state.currentUserId) ?? state.users[0];
+    if (currentUser && currentUser.role !== 'ADMIN') {
+      return respond(config, 403, { error: 'Forbidden' });
+    }
+    if (typeof body.enabled === 'boolean') {
+      state.ledgerConfig.enabled = body.enabled;
+    }
+    if (typeof body.ledgerUrl === 'string' && body.ledgerUrl.trim()) {
+      state.ledgerConfig.ledgerUrl = normalizeLedgerBaseUrl(body.ledgerUrl);
+    }
+    if (typeof body.tenantId === 'string') {
+      state.ledgerConfig.tenantId = body.tenantId.trim();
+    }
+    if (typeof body.idrMultiplier === 'number' && body.idrMultiplier >= 1) {
+      state.ledgerConfig.idrMultiplier = Math.round(body.idrMultiplier);
+    }
+    if (typeof body.ppnRate === 'number' && body.ppnRate >= 0 && body.ppnRate <= 1) {
+      state.ledgerConfig.ppnRate = body.ppnRate;
+    }
+    if (typeof body.signingSecret === 'string' && body.signingSecret.trim()) {
+      setDemoSigningSecret(body.signingSecret);
+    }
+    saveState(state);
+    return respond(config, 200, {
+      config: toPublicDemoLedgerConfig(state),
+      outbox: [...state.ledgerOutbox],
+    });
+  }
+
+  if (path === '/integrations/ledger-stream/ping' && method === 'post') {
+    ensureLedgerDefaults(state);
+    const baseUrl = normalizeLedgerBaseUrl(state.ledgerConfig.ledgerUrl);
+    if (!baseUrl) {
+      return respond(config, 200, { ok: false, service: '', message: 'Ledger Base URL is empty' });
+    }
+    try {
+      const res = await globalThis.fetch(`${baseUrl}/api/v1/health`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (res.ok && data.status === 'ok') {
+        const svc = typeof data.service === 'string' ? data.service : 'legacya-ledger';
+        return respond(config, 200, {
+          ok: true,
+          service: svc,
+          message: `Connected to ${svc} (${baseUrl})`,
+        });
+      }
+      return respond(config, 200, {
+        ok: false,
+        service: '',
+        message: `Unexpected health response (HTTP ${res.status})`,
+      });
+    } catch (err: unknown) {
+      return respond(config, 200, {
+        ok: false,
+        service: '',
+        message: err instanceof Error ? err.message : 'Unable to reach Legacya Ledger',
+      });
+    }
+  }
+
+  if (path === '/integrations/ledger-stream/test' && method === 'post') {
+    ensureLedgerDefaults(state);
+    const kind: ErpLedgerEventType =
+      body.eventType === 'inventory.cogs_posted' ? 'inventory.cogs_posted' : 'po.received';
+    const suffix = Date.now().toString().slice(-6);
+    const env =
+      kind === 'po.received'
+        ? buildBrowserPoReceivedEnvelope({
+            tenantId: state.ledgerConfig.tenantId || 'unconfigured-tenant',
+            poId: `po-demo-test-${suffix}`,
+            receiptBatchRef: '01',
+            supplierName: 'TechVault Distributors',
+            idrMultiplier: state.ledgerConfig.idrMultiplier,
+            ppnRate: state.ledgerConfig.ppnRate,
+            lines: [{ sku: 'ELEC-SSD-001', name: '2TB NVMe SSD', qty: 2, unitCost: 145 }],
+          })
+        : buildBrowserCogsEnvelope({
+            tenantId: state.ledgerConfig.tenantId || 'unconfigured-tenant',
+            movementId: `mov-demo-test-${suffix}`,
+            movementType: 'issue',
+            sku: 'PRPH-KBD-001',
+            productName: 'Mechanical Keyboard TKL',
+            qty: 2,
+            unitCost: 80,
+            idrMultiplier: state.ledgerConfig.idrMultiplier,
+          });
+    const record = await enqueueDemoLedgerEnvelope(state, env);
+    return respond(config, 201, { record, outbox: [...state.ledgerOutbox] });
+  }
+
+  if (path === '/integrations/ledger-stream/retry' && method === 'post') {
+    ensureLedgerDefaults(state);
+    const targetId = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : null;
+    const targets = targetId
+      ? state.ledgerOutbox.filter((r) => r.id === targetId)
+      : state.ledgerOutbox.filter((r) => r.status === 'queued' || r.status === 'failed');
+
+    for (const rec of targets) {
+      if (rec.envelope.tenant_id === 'unconfigured-tenant' && state.ledgerConfig.tenantId) {
+        rec.envelope = { ...rec.envelope, tenant_id: state.ledgerConfig.tenantId };
+      }
+      rec.status = 'sending';
+      rec.attempts += 1;
+      const result = await transmitDemoEnvelope(state, rec.envelope);
+      rec.status = result.status;
+      rec.httpStatus = result.httpStatus;
+      rec.inboxId = result.inboxId;
+      rec.journalEntryId = result.journalEntryId;
+      rec.errorMessage = result.errorMessage;
+      rec.updatedAt = new Date().toISOString();
+    }
+    saveState(state);
+    return respond(config, 200, { outbox: [...state.ledgerOutbox] });
+  }
+
+  if (path === '/integrations/ledger-stream/delivered' && method === 'delete') {
+    ensureLedgerDefaults(state);
+    state.ledgerOutbox = state.ledgerOutbox.filter(
+      (r) => r.status === 'queued' || r.status === 'failed'
+    );
+    saveState(state);
+    return respond(config, 200, { outbox: [...state.ledgerOutbox] });
   }
 
   return respond(config, 404, { error: `Demo route not found: ${method.toUpperCase()} ${path}` });

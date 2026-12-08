@@ -1,5 +1,6 @@
 import { Prisma, POStatus } from '@prisma/client';
 import { prisma } from './prisma.service';
+import { ledgerStreamService } from './ledger-stream.service';
 import { z } from 'zod';
 
 export const ReceiveLinesSchema = z.object({
@@ -86,7 +87,10 @@ export const ordersService = {
   },
 
   async receive(poId: string, input: ReceiveLinesInput) {
-    return prisma.$transaction(async (tx) => {
+    const receivedBatch: Array<{ sku: string; name: string; qty: number; unitCost: number }> = [];
+    let batchMovementId = '';
+
+    const result = await prisma.$transaction(async (tx) => {
       const po = await tx.purchaseOrder.findUniqueOrThrow({
         where:   { id: poId },
         include: { lines: true },
@@ -114,7 +118,7 @@ export const ordersService = {
           data:  { receivedQty: { increment: qty } },
         });
 
-        await tx.stockMovement.create({
+        const mov = await tx.stockMovement.create({
           data: {
             type:        'receive',
             productId:   product.id,
@@ -123,9 +127,20 @@ export const ordersService = {
             note:        note ?? null,
           },
         });
+        if (!batchMovementId) {
+          batchMovementId = mov.id;
+        }
+
         await tx.product.update({
           where: { id: product.id },
           data:  { currentQty: { increment: qty } },
+        });
+
+        receivedBatch.push({
+          sku: product.sku,
+          name: product.name,
+          qty,
+          unitCost: Number(line.unitCost),
         });
       }
 
@@ -154,5 +169,20 @@ export const ordersService = {
         })),
       };
     });
+
+    if (receivedBatch.length > 0) {
+      void ledgerStreamService
+        .emitPoReceived({
+          poId,
+          receiptBatchRef: batchMovementId || String(Date.now()),
+          supplierName: result.supplierName,
+          lines: receivedBatch,
+        })
+        .catch(() => {
+          // Outbox retains failures without breaking warehouse PO receipt
+        });
+    }
+
+    return result;
   },
 };
